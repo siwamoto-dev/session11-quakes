@@ -1,0 +1,487 @@
+
+name: Session 11 - Android Emulator E2E Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'APK release tag'
+        required: true
+        type: string
+        default: 'session11-build-5-1'
+
+      test_live_api:
+        description: 'Also test live USGS API connection'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: session11-android-e2e
+  cancel-in-progress: false
+
+jobs:
+  android-e2e:
+    name: Android 15 - APK E2E Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      # ==========================================
+      # 1. Download the published APK
+      # ==========================================
+
+      - name: Download APK from GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        shell: bash
+        run: |
+          [[ "$RELEASE_TAG" =~ ^session11-build-[0-9]+-[0-9]+$ ]]
+
+          mkdir -p release-apk evidence
+
+          echo "Android E2E test: not executed yet" \
+            > evidence/report.txt
+
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'session11-quakes-android-debug.apk' \
+            --pattern 'SHA256SUMS.txt' \
+            --dir release-apk
+
+          cd release-apk
+
+          test -s session11-quakes-android-debug.apk
+
+          grep -E \
+            '^[a-fA-F0-9]{64} [ *]session11-quakes-android-debug\.apk$' \
+            SHA256SUMS.txt > APK_SHA256.txt
+
+          sha256sum -c APK_SHA256.txt
+
+          ls -lh
+
+      # ==========================================
+      # 2. Enable hardware acceleration
+      # ==========================================
+
+      - name: Enable KVM
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+          ls -l /dev/kvm
+
+          test -r /dev/kvm
+          test -w /dev/kvm
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # ==========================================
+      # 3. Create E2E test script
+      # ==========================================
+
+      - name: Prepare Android UI test
+        shell: bash
+        run: |
+          cat > android_e2e.py <<'PY'
+          import os
+          import re
+          import time
+          import subprocess
+          import traceback
+          import xml.etree.ElementTree as ET
+
+          from pathlib import Path
+
+          APP = "org.example.session11_quakes"
+
+          APK = Path(
+              "release-apk/session11-quakes-android-debug.apk"
+          )
+
+          OUT = Path("evidence")
+          OUT.mkdir(exist_ok=True)
+
+          report = []
+
+          def record(message):
+              print(message, flush=True)
+              report.append(message)
+              (OUT / "report.txt").write_text(
+                  "\n".join(report) + "\n",
+                  encoding="utf-8",
+              )
+
+          def adb(*args, timeout=40):
+              result = subprocess.run(
+                  ["adb", *args],
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  errors="replace",
+                  timeout=timeout,
+                  check=True,
+              )
+              return result.stdout
+
+          def screenshot(name):
+              data = subprocess.check_output(
+                  ["adb", "exec-out", "screencap", "-p"],
+                  timeout=30,
+              )
+
+              if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                  raise RuntimeError("Invalid screenshot")
+
+              (OUT / f"{name}.png").write_bytes(data)
+
+          def dump_ui():
+              remote = "/sdcard/session11-ui.xml"
+
+              adb("shell", "rm", "-f", remote)
+
+              adb(
+                  "shell",
+                  "uiautomator",
+                  "dump",
+                  remote,
+              )
+
+              raw = adb(
+                  "exec-out",
+                  "cat",
+                  remote,
+              )
+
+              (OUT / "latest-ui.xml").write_text(
+                  raw,
+                  encoding="utf-8",
+              )
+
+              return ET.fromstring(raw)
+
+          def normalize(text):
+              return re.sub(r"\s+", "", text)
+
+          def node_text(node):
+              return " ".join([
+                  node.get("text", ""),
+                  node.get("content-desc", ""),
+              ])
+
+          def wait_for_text(expected, timeout=45):
+              deadline = time.monotonic() + timeout
+              target = normalize(expected)
+              last_error = None
+
+              while time.monotonic() < deadline:
+                  try:
+                      root = dump_ui()
+
+                      candidates = [
+                          node
+                          for node in root.iter("node")
+                          if node.get("package") == APP
+                          and target in normalize(
+                              node_text(node)
+                          )
+                      ]
+
+                      if candidates:
+                          candidates.sort(
+                              key=lambda node: len(
+                                  normalize(node_text(node))
+                              )
+                          )
+                          return candidates[0]
+
+                  except Exception as error:
+                      last_error = error
+
+                  time.sleep(2)
+
+              raise AssertionError(
+                  f"Text not found: {expected}; "
+                  f"last error: {last_error}"
+              )
+
+          def tap_text(label):
+              node = wait_for_text(label)
+
+              bounds = node.get("bounds", "")
+
+              values = [
+                  int(value)
+                  for value in re.findall(r"-?\d+", bounds)
+              ]
+
+              if len(values) != 4:
+                  raise AssertionError(
+                      f"Invalid bounds: {bounds}"
+                  )
+
+              x1, y1, x2, y2 = values
+
+              if x2 <= x1 or y2 <= y1:
+                  raise AssertionError(
+                      f"Widget not visible: {label}"
+                  )
+
+              x = (x1 + x2) // 2
+              y = (y1 + y2) // 2
+
+              print(f"Tap: {label} ({x}, {y})")
+
+              adb(
+                  "shell",
+                  "input",
+                  "tap",
+                  str(x),
+                  str(y),
+              )
+
+              time.sleep(1)
+
+          def verify_counts(count, name):
+              expected = (
+                  f"一致 {count}件"
+                  f"／表示 {count}件"
+              )
+
+              wait_for_text(expected)
+
+              screenshot(name)
+
+              record(
+                  f"PASS: {name}: "
+                  f"matched={count}, displayed={count}"
+              )
+
+          def main():
+              record("Android emulator E2E test")
+
+              record(
+                  "Android SDK: " +
+                  adb(
+                      "shell",
+                      "getprop",
+                      "ro.build.version.sdk",
+                  ).strip()
+              )
+
+              # Use a sufficiently large test viewport.
+              adb("shell", "wm", "size", "1080x2160")
+              adb("shell", "wm", "density", "320")
+
+              adb(
+                  "shell",
+                  "settings",
+                  "put",
+                  "system",
+                  "font_scale",
+                  "1.0",
+              )
+
+              adb(
+                  "shell",
+                  "input",
+                  "keyevent",
+                  "KEYCODE_WAKEUP",
+              )
+
+              adb("shell", "wm", "dismiss-keyguard")
+
+              # T1: Install APK.
+              result = adb(
+                  "install",
+                  "-r",
+                  str(APK),
+                  timeout=180,
+              )
+
+              if "Success" not in result:
+                  raise RuntimeError(result)
+
+              record("PASS: APK installed")
+
+              # T2: Launch the Flutter application.
+              launch = adb(
+                  "shell",
+                  "am",
+                  "start",
+                  "-W",
+                  "-n",
+                  APP + "/.MainActivity",
+              )
+
+              record(launch.strip())
+
+              wait_for_text("模擬データで練習")
+
+              screenshot("01-app-launch")
+
+              record("PASS: Application launched")
+
+              # T3: Load deterministic sample data.
+              tap_text("模擬データで練習")
+
+              verify_counts(6, "02-all-events")
+
+              # T4: Select M5.0 or greater.
+              tap_text("M5.0以上")
+
+              verify_counts(3, "03-magnitude-5")
+
+              # T5: Select M7.0 or greater.
+              tap_text("M7.0以上")
+
+              verify_counts(0, "04-magnitude-7")
+
+              wait_for_text(
+                  "条件に一致する地震は0件"
+              )
+
+              screenshot("05-empty-message")
+
+              record("PASS: Empty result message")
+
+              # T6: Restore all events.
+              tap_text("全件")
+
+              verify_counts(6, "06-restored-all")
+
+              # T7: Optional live USGS test.
+              if os.environ.get(
+                  "TEST_LIVE_API", "false"
+              ).lower() == "true":
+
+                  tap_text("USGSから取得")
+
+                  wait_for_text(
+                      "取得・JSON解析に成功",
+                      timeout=60,
+                  )
+
+                  screenshot("07-live-usgs")
+
+                  record("PASS: Live USGS request")
+
+              else:
+                  record(
+                      "UNVERIFIED: Live USGS request "
+                      "(optional test disabled)"
+                  )
+
+              record("PASS: Android E2E checks completed")
+
+          try:
+              main()
+
+          except Exception:
+              error = traceback.format_exc()
+
+              record("FAIL: " + error)
+
+              try:
+                  screenshot("99-failure")
+              except Exception:
+                  pass
+
+              raise
+
+          finally:
+              try:
+                  logs = adb(
+                      "logcat",
+                      "-d",
+                      "-v",
+                      "threadtime",
+                  )
+
+                  (OUT / "logcat.txt").write_text(
+                      logs,
+                      encoding="utf-8",
+                  )
+
+              except Exception as error:
+                  print(f"Logcat unavailable: {error}")
+
+              try:
+                  dump_ui()
+              except Exception:
+                  pass
+
+          PY
+
+          python3 -m py_compile android_e2e.py
+
+      # ==========================================
+      # 4. Boot Android and execute the test
+      # ==========================================
+
+      - name: Start Android 15 and run E2E test
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          TEST_LIVE_API: ${{ inputs.test_live_api }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7_pro
+          emulator-boot-timeout: 600
+          disable-animations: true
+          emulator-options: >-
+            -no-window
+            -gpu swiftshader
+            -noaudio
+            -no-boot-anim
+            -no-snapshot
+            -camera-back none
+          script: python3 android_e2e.py
+
+      # ==========================================
+      # 5. Save screenshots and diagnostic logs
+      # ==========================================
+
+      - name: Upload Android test evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: session11-android-e2e-${{ github.run_number }}
+          path: evidence/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Write test summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## Session 11 Android E2E Test" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+          echo '```text' >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f evidence/report.txt ]; then
+            cat evidence/report.txt \
+              >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Test report unavailable" \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+          echo "See Artifacts for screenshots and logs." \
+            >> "$GITHUB_STEP_SUMMARY"
