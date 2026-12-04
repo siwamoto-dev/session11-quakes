@@ -69,18 +69,55 @@ void main() {
     tester.view.devicePixelRatio = 1.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
+
+    Future<void> selectFilter(String label) async {
+      final chip = find.widgetWithText(ChoiceChip, label);
+      if (!tester.any(chip)) {
+        await tester.scrollUntilVisible(chip, -150,
+          scrollable: find.descendant(of: find.byType(ListView),
+            matching: find.byType(Scrollable)).first);
+      }
+      expect(chip, findsOneWidget);
+      await tester.ensureVisible(chip);
+      await tester.pumpAndSettle();
+      expect(chip.hitTestable(), findsOneWidget,
+          reason: 'Filter chip must be tappable: $label');
+      await tester.tap(chip.hitTestable());
+      await tester.pumpAndSettle();
+      expect(tester.widget<ChoiceChip>(chip).selected, isTrue,
+          reason: 'Filter must be selected: $label');
+    }
+
+    Future<void> verifyVisible(Finder target) async {
+      final scrollable = find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      ).first;
+      if (!tester.any(target)) {
+        await tester.scrollUntilVisible(target, 150, scrollable: scrollable);
+      } else {
+        await tester.ensureVisible(target);
+      }
+      await tester.pumpAndSettle();
+      expect(target, findsOneWidget);
+    }
+
     await tester.pumpWidget(const Session11App());
-    await tester.tap(find.text('模擬データで練習'));
+    final sample = find.text('模擬データで練習');
+    await tester.ensureVisible(sample);
+    await tester.tap(sample);
     await tester.pumpAndSettle();
-    expect(find.textContaining('一致 6件'), findsOneWidget);
-    await tester.tap(find.widgetWithText(ChoiceChip, 'M5.0以上'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('一致 3件'), findsOneWidget);
-    await tester.tap(find.widgetWithText(ChoiceChip, 'M7.0以上'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('条件に一致する地震は0件'), findsOneWidget);
-    await tester.tap(find.widgetWithText(ChoiceChip, '全件'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('一致 6件'), findsOneWidget);
+    await verifyVisible(find.textContaining('一致 6件／表示 6件'));
+
+    await selectFilter('M5.0以上');
+    await verifyVisible(find.textContaining('一致 3件／表示 3件'));
+
+    await selectFilter('M7.0以上');
+    await verifyVisible(find.textContaining('一致 0件／表示 0件'));
+    await verifyVisible(find.text('条件に一致する地震は0件です（取得失敗ではありません）'));
+
+    await selectFilter('全件');
+    await verifyVisible(find.textContaining('一致 6件／表示 6件'));
+    expect(find.textContaining('条件に一致する地震は0件'), findsNothing);
   });
 }
