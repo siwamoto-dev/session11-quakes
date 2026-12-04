@@ -1,5 +1,5 @@
 
-name: Session 11 - Test and Build
+name: Session 11 - Test, Build and Release
 
 on:
   workflow_dispatch:
@@ -15,9 +15,9 @@ on:
         default: false
 
       build_android:
-        description: 'Also build Android debug APK'
+        description: 'Build Android APK and create GitHub Release'
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -32,12 +32,11 @@ concurrency:
 jobs:
 
   # ==========================================
-  # Static analysis, tests and Web build
+  # 1. Static analysis, tests and Web build
   # ==========================================
 
   verify-web:
     name: Test and Build Flutter Web
-
     runs-on: ubuntu-24.04
     timeout-minutes: 35
 
@@ -160,7 +159,211 @@ jobs:
           retention-days: 7
 
   # ==========================================
-  # Prepare GitHub Pages
+  # 2. Android APK build
+  # ==========================================
+
+  build-android:
+    name: Build Android Debug APK
+
+    if: inputs.build_android
+
+    needs: verify-web
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Create Android project
+        shell: bash
+        run: |
+          flutter --version
+
+          flutter create \
+            --platforms=android \
+            --org org.example \
+            --project-name=session11_quakes \
+            app
+
+          cp lib/session11_main.dart app/lib/main.dart
+
+          python3 - <<'PY'
+          from pathlib import Path
+
+          p = Path(
+              'app/android/app/src/main/AndroidManifest.xml'
+          )
+
+          s = p.read_text()
+
+          if 'android.permission.INTERNET' not in s:
+              assert '<application' in s
+              s = s.replace(
+                  '<application',
+                  '<uses-permission android:name="android.permission.INTERNET" />\n    <application',
+                  1
+              )
+              p.write_text(s)
+          PY
+
+          cd app
+
+          flutter pub add 'http:1.6.0'
+
+      - name: Build Android APK
+        working-directory: app
+        run: |
+          flutter build apk --debug
+
+      - name: Prepare APK artifact
+        shell: bash
+        run: |
+          APK="app/build/app/outputs/flutter-apk/app-debug.apk"
+
+          test -s "$APK"
+
+          cp "$APK" session11-quakes-android-debug.apk
+
+          ls -lh session11-quakes-android-debug.apk
+
+          sha256sum session11-quakes-android-debug.apk
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: session11-quakes-android-debug
+          path: session11-quakes-android-debug.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  # ==========================================
+  # 3. GitHub Release
+  # ==========================================
+
+  release:
+    name: Publish APK and Web ZIP to GitHub Releases
+
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      inputs.build_android
+
+    needs:
+      - verify-web
+      - build-android
+
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+      actions: read
+
+    steps:
+      - name: Download Android APK
+        uses: actions/download-artifact@v8
+        with:
+          name: session11-quakes-android-debug
+          path: release-assets
+
+      - name: Download Web ZIP
+        uses: actions/download-artifact@v8
+        with:
+          name: session11-quakes-web
+          path: release-assets
+
+      - name: Verify release assets
+        shell: bash
+        run: |
+          test -s release-assets/session11-quakes-android-debug.apk
+
+          test -s release-assets/session11-quakes-web.zip
+
+          ls -lh release-assets
+
+          cd release-assets
+
+          sha256sum \
+            session11-quakes-android-debug.apk \
+            session11-quakes-web.zip \
+            > SHA256SUMS.txt
+
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          TAG="session11-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+
+          cat > release-notes.md <<EOF
+          ## Shiny-lab Programming Seminar Session 11
+
+          AIと一緒にアプリを進化させよう！
+
+          ### Features
+
+          - USGS earthquake data
+          - Magnitude filtering
+          - Sample data mode
+          - Empty result handling
+          - Android and Web support
+
+          ### Build verification
+
+          - Static analysis completed
+          - Automated tests passed
+          - Flutter Web build completed
+          - Android debug APK build completed
+
+          ### Download
+
+          - APK: Android learning application
+          - ZIP: Web application
+          - SHA256SUMS.txt: File integrity checksums
+
+          Android APK is intended for learning and testing.
+          Physical-device testing is not included in this CI run.
+
+          Commit: ${GITHUB_SHA}
+          Flutter: ${FLUTTER_VERSION}
+          EOF
+
+          gh release create "$TAG" \
+            release-assets/session11-quakes-android-debug.apk \
+            release-assets/session11-quakes-web.zip \
+            release-assets/SHA256SUMS.txt \
+            --target "$GITHUB_SHA" \
+            --title "Session 11 Build ${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}" \
+            --notes-file release-notes.md \
+            --latest
+
+          RELEASE_URL="$(gh release view "$TAG" --json url --jq '.url')"
+
+          echo "## Session 11 Release" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "[Download APK and Web ZIP]($RELEASE_URL)" \
+            >> "$GITHUB_STEP_SUMMARY"
+
+  # ==========================================
+  # 4. Prepare GitHub Pages
   # ==========================================
 
   prepare-pages:
@@ -231,7 +434,7 @@ jobs:
           path: app/build/web
 
   # ==========================================
-  # Deploy GitHub Pages
+  # 5. Deploy GitHub Pages
   # ==========================================
 
   deploy-pages:
@@ -270,84 +473,3 @@ jobs:
 
           echo "[Open Session 11]($PAGE_URL)" \
             >> "$GITHUB_STEP_SUMMARY"
-
-  # ==========================================
-  # Optional Android APK build
-  # ==========================================
-
-  build-android:
-    name: Build Android Debug APK
-
-    if: inputs.build_android
-
-    needs: verify-web
-
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set up Java
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Prepare Flutter SDK
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          cache: true
-
-      - name: Create Android project
-        shell: bash
-        run: |
-          flutter --version
-
-          flutter create \
-            --platforms=android \
-            --org org.example \
-            --project-name=session11_quakes \
-            app
-
-          cp lib/session11_main.dart app/lib/main.dart
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          p = Path(
-              'app/android/app/src/main/AndroidManifest.xml'
-          )
-
-          s = p.read_text()
-
-          if 'android.permission.INTERNET' not in s:
-              assert '<application' in s
-              s = s.replace(
-                  '<application',
-                  '<uses-permission android:name="android.permission.INTERNET" />\n    <application',
-                  1
-              )
-              p.write_text(s)
-          PY
-
-          cd app
-
-          flutter pub add 'http:1.6.0'
-
-      - name: Build Android APK
-        working-directory: app
-        run: flutter build apk --debug
-
-      - name: Upload Android APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: session11-quakes-android-debug
-          path: app/build/app/outputs/flutter-apk/app-debug.apk
-          if-no-files-found: error
-          retention-days: 7
