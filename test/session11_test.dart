@@ -70,54 +70,58 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
+    final counts = find.byKey(const ValueKey('session11-counts'));
+    final emptyFilter = find.byKey(const ValueKey('session11-empty-filter'));
+    final emptyFeed = find.byKey(const ValueKey('session11-empty-feed'));
+
+    String visibleTexts() => tester.widgetList<Text>(find.byType(Text))
+        .map((widget) => widget.data ?? widget.textSpan?.toPlainText() ?? '')
+        .join(' | ');
+
     Future<void> selectFilter(String label) async {
       final chip = find.widgetWithText(ChoiceChip, label);
-      if (!tester.any(chip)) {
-        await tester.scrollUntilVisible(chip, -150,
-          scrollable: find.descendant(of: find.byType(ListView),
-            matching: find.byType(Scrollable)).first);
-      }
-      expect(chip, findsOneWidget);
+      expect(chip, findsOneWidget, reason: visibleTexts());
       await tester.ensureVisible(chip);
       await tester.pumpAndSettle();
-      expect(chip.hitTestable(), findsOneWidget,
-          reason: 'Filter chip must be tappable: $label');
+      expect(chip.hitTestable(), findsOneWidget);
       await tester.tap(chip.hitTestable());
       await tester.pumpAndSettle();
-      expect(tester.widget<ChoiceChip>(chip).selected, isTrue,
-          reason: 'Filter must be selected: $label');
+      expect(tester.widget<ChoiceChip>(chip).selected, isTrue);
     }
 
-    Future<void> verifyVisible(Finder target) async {
-      final scrollable = find.descendant(
-        of: find.byType(ListView),
-        matching: find.byType(Scrollable),
-      ).first;
-      if (!tester.any(target)) {
-        await tester.scrollUntilVisible(target, 150, scrollable: scrollable);
-      } else {
-        await tester.ensureVisible(target);
-      }
-      await tester.pumpAndSettle();
-      expect(target, findsOneWidget);
+    void verifyCounts(int matched) {
+      expect(counts, findsOneWidget, reason: visibleTexts());
+      expect(tester.widget<Text>(counts).data,
+          '受信レコード 6件／地震 6件／一致 ${matched}件／表示 ${matched}件');
+      expect(emptyFeed, findsNothing);
     }
 
     await tester.pumpWidget(const Session11App());
-    final sample = find.text('模擬データで練習');
+    final sample = find.widgetWithText(OutlinedButton, '模擬データで練習');
+    expect(sample, findsOneWidget);
     await tester.ensureVisible(sample);
-    await tester.tap(sample);
     await tester.pumpAndSettle();
-    await verifyVisible(find.textContaining('一致 6件／表示 6件'));
+    expect(sample.hitTestable(), findsOneWidget);
+    await tester.tap(sample.hitTestable());
+    await tester.pumpAndSettle();
+    verifyCounts(6);
+    expect(emptyFilter, findsNothing);
 
     await selectFilter('M5.0以上');
-    await verifyVisible(find.textContaining('一致 3件／表示 3件'));
+    verifyCounts(3);
+    expect(emptyFilter, findsNothing);
 
     await selectFilter('M7.0以上');
-    await verifyVisible(find.textContaining('一致 0件／表示 0件'));
-    await verifyVisible(find.text('条件に一致する地震は0件です（取得失敗ではありません）'));
+    verifyCounts(0);
+    expect(emptyFilter, findsOneWidget, reason: visibleTexts());
+    expect(tester.widget<Text>(emptyFilter).data,
+        '条件に一致する地震は0件です（取得失敗ではありません）');
+    await tester.ensureVisible(emptyFilter);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(find.byType(ListView)).contains(tester.getCenter(emptyFilter)), isTrue);
 
     await selectFilter('全件');
-    await verifyVisible(find.textContaining('一致 6件／表示 6件'));
-    expect(find.textContaining('条件に一致する地震は0件'), findsNothing);
+    verifyCounts(6);
+    expect(emptyFilter, findsNothing);
   });
 }
