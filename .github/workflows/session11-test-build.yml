@@ -1,0 +1,166 @@
+# Shiny-lab Session 11 - manual run, no automatic public release.
+name: Session 11 - Test and Build
+on:
+  workflow_dispatch:
+    inputs:
+      publish_pages:
+        description: 'Publish Pages in a NEW session11-quakes repo only'
+        type: boolean
+        default: false
+      confirm_dedicated_repo:
+        description: 'Confirm no older Pages content will be overwritten'
+        type: boolean
+        default: false
+      build_android:
+        description: 'Also build Android debug APK (optional)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: session11-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  verify-web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Record SDK and create isolated Web project
+        shell: bash
+        run: |
+          flutter --version
+          test -f lib/session11_main.dart
+          test -f test/session11_test.dart
+          flutter create --platforms=web --org org.example --project-name=session11_quakes app
+          cp lib/session11_main.dart app/lib/main.dart
+          rm -f app/test/widget_test.dart
+          cp test/session11_test.dart app/test/session11_test.dart
+          cd app
+          flutter pub add 'http:1.6.0'
+      - name: Static analysis
+        working-directory: app
+        run: flutter analyze --no-fatal-infos lib/main.dart test/session11_test.dart
+      - name: Run unit and widget tests (must pass)
+        working-directory: app
+        run: flutter test test/session11_test.dart
+      - name: Build Web for local HTTP server
+        working-directory: app
+        run: flutter build web --release --base-href /
+      - name: Package Web
+        shell: bash
+        working-directory: app/build/web
+        run: |
+          test -f index.html
+          zip -r "$GITHUB_WORKSPACE/session11-quakes-web.zip" .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: session11-quakes-web
+          path: session11-quakes-web.zip
+          if-no-files-found: error
+          retention-days: 7
+  prepare-pages:
+    # Extra guard: neither an existing Session 7/10 repo nor other branches can publish.
+    if: github.ref == 'refs/heads/main' && github.event.repository.name == 'session11-quakes' && inputs.publish_pages && inputs.confirm_dedicated_repo
+    needs: verify-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+        id: pages
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Build Pages version with repository base path
+        env:
+          BASE_PATH: ${{ steps.pages.outputs.base_path }}
+        shell: bash
+        run: |
+          flutter --version
+          flutter create --platforms=web --org org.example --project-name=session11_quakes app
+          cp lib/session11_main.dart app/lib/main.dart
+          cd app
+          flutter pub add 'http:1.6.0'
+          flutter build web --release --base-href "${BASE_PATH%/}/"
+          test -f build/web/index.html
+          touch build/web/.nojekyll
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: app/build/web
+  deploy-pages:
+    if: github.ref == 'refs/heads/main' && github.event.repository.name == 'session11-quakes' && inputs.publish_pages && inputs.confirm_dedicated_repo
+    needs: prepare-pages
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
+      - name: Show deployment URL
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: echo "[Open Session 11]($PAGE_URL)" >> "$GITHUB_STEP_SUMMARY"
+  build-android:
+    if: inputs.build_android
+    needs: verify-web
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Create Android project and grant Internet permission
+        shell: bash
+        run: |
+          flutter --version
+          flutter create --platforms=android --org org.example --project-name=session11_quakes app
+          cp lib/session11_main.dart app/lib/main.dart
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('app/android/app/src/main/AndroidManifest.xml')
+          s = p.read_text()
+          if 'android.permission.INTERNET' not in s:
+              assert '<application' in s
+              s = s.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
+              p.write_text(s)
+          PY
+          cd app
+          flutter pub add 'http:1.6.0'
+      - name: Build Android debug APK
+        working-directory: app
+        run: flutter build apk --debug
+      - uses: actions/upload-artifact@v7
+        with:
+          name: session11-quakes-android-debug
+          path: app/build/app/outputs/flutter-apk/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7
